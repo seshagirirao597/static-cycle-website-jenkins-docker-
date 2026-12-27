@@ -66,18 +66,16 @@ jobs:
           EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
         run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER_NAME"
 
-      - name: Apply website Service
-        run: kubectl apply --filename k8s/service.yaml
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
 
-      - name: Apply website Deployment
+      - name: Deploy Helm chart
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
-          image="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
-          kubectl create deployment "$K8S_DEPLOYMENT" \
-            --image="$image" \
-            --port=80 \
-            --replicas=1 \
-            --dry-run=client \
-            --output=yaml | kubectl apply --filename=-
-          kubectl rollout status "deployment/$K8S_DEPLOYMENT" --timeout=180s
+          helm upgrade --install "$K8S_DEPLOYMENT" ./helm/static-cycle-website \
+            --namespace default \
+            --set-string image.repository="$ECR_REGISTRY/$ECR_REPOSITORY" \
+            --set-string image.tag="$GITHUB_SHA" \
+            --wait \
+            --timeout 180s
