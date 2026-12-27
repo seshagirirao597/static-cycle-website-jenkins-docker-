@@ -1,0 +1,83 @@
+name: CI/CD
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY: static-website-repo
+  K8S_DEPLOYMENT: static-cycle-website
+
+jobs:
+  ci:
+    name: Build and smoke-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build --tag static-cycle-website:${{ github.sha }} .
+
+      - name: Smoke-test website pages
+        run: |
+          docker run --detach --publish 8080:80 --name static-cycle-website static-cycle-website:${{ github.sha }}
+          for page in index.html about.html cycle.html news.html contact.html; do
+            curl --fail --retry 10 --retry-connrefused --retry-delay 2 "http://localhost:8080/$page"
+          done
+
+  deploy:
+    name: Publish to ECR and deploy to EKS
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          image="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          docker build --tag "$image" --tag "$ECR_REGISTRY/$ECR_REPOSITORY:latest" .
+          docker push "$image"
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+
+      - name: Configure kubectl
+        env:
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER_NAME"
+
+      - name: Apply website Service
+        run: kubectl apply --filename k8s/service.yaml
+
+      - name: Apply website Deployment
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          image="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          kubectl create deployment "$K8S_DEPLOYMENT" \
+            --image="$image" \
+            --port=80 \
+            --replicas=1 \
+            --dry-run=client \
+            --output=yaml | kubectl apply --filename=-
+          kubectl rollout status "deployment/$K8S_DEPLOYMENT" --timeout=180s
